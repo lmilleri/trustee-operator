@@ -9,7 +9,9 @@ allow if {
 
 }
 
-any_not_affirming if {
-    some _, submod in input.submods
-    submod["ear.status"] != "affirming"
+allow if {
+    count(input.submods) > 0
+    every _, submod in input.submods {
+        object.get(submod, "ear_status", object.get(submod, "ear.status", "")) == "affirming"
+    }
 }
