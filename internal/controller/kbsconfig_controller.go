@@ -55,7 +55,16 @@ type KbsConfigReconciler struct {
 	kbsConfig       *confidentialcontainersorgv1alpha1.KbsConfig
 	templateManager *TemplateManager
 	log             logr.Logger
-	namespace       string
+	// namespace holds the namespace of the KbsConfig currently being reconciled.
+	// It is set per-reconcile from req.Namespace so the controller works in both
+	// single- and multi-namespace watch modes.
+	namespace string
+	// WatchMode selects how many namespaces the operator reconciles:
+	// WatchModeSingleNamespace (default) or WatchModeMultiNamespace.
+	WatchMode string
+	// WatchNamespace is the single namespace to watch when WatchMode is
+	// WatchModeSingleNamespace. It is ignored in multi-namespace mode.
+	WatchNamespace string
 	// IsOpenShift toggles OpenShift-specific NetworkPolicy peers (openshift-dns
 	// namespace, ingress router). It defaults to false, i.e. vanilla Kubernetes behavior.
 	IsOpenShift bool
@@ -67,7 +76,7 @@ type KbsConfigReconciler struct {
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
-//+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;update
+//+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;update
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=config.openshift.io,resources=proxies,verbs=get;list;watch
 //+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -87,6 +96,10 @@ type KbsConfigReconciler struct {
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.14.1/pkg/reconcile
 func (r *KbsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	r.log.Info("Reconciling KbsConfig", "name", req.Name, "namespace", req.Namespace)
+
+	// Reconcile against the namespace of the request so the controller handles
+	// resources in any watched namespace, not just the operator's own.
+	r.namespace = req.Namespace
 
 	// Get the KbsConfig instance
 	r.kbsConfig = &confidentialcontainersorgv1alpha1.KbsConfig{}
@@ -129,6 +142,22 @@ func (r *KbsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			r.log.Info("Failed to update KbsConfig after removing kbsFinalizer", "err", err)
 			return ctrl.Result{}, err
 		}
+		return ctrl.Result{}, nil
+	}
+
+	// Enforce namespace opt-in on every reconcile. Watches on owned dependents
+	// are not namespace-filtered, so a Deployment/Service/etc. event can enqueue
+	// a KbsConfig in a namespace whose enable label has since been removed.
+	// Deletion was handled above so finalizer cleanup can still finish for
+	// previously managed resources.
+	eligible, err := isNamespaceEligible(ctx, r.Client, r.WatchMode, r.WatchNamespace, r.namespace)
+	if err != nil {
+		r.log.Info("Failed to check namespace eligibility", "err", err)
+		return ctrl.Result{}, err
+	}
+	if !eligible {
+		r.log.Info("Namespace is not enabled for trustee management; skipping reconcile",
+			"namespace", r.namespace)
 		return ctrl.Result{}, nil
 	}
 
@@ -1094,15 +1123,9 @@ func (r *KbsConfigReconciler) updateKbsDeployment(ctx context.Context, deploymen
 // SetupWithManager sets up the controller with the Manager.
 func (r *KbsConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
-	// Get the namespace that the controller is running in
-	r.namespace = os.Getenv("POD_NAMESPACE")
-	if r.namespace == "" {
-		r.namespace = KbsOperatorNamespace
-	}
-
 	// Create a logr instance and assign it to r.log
 	r.log = ctrl.Log.WithName("kbsconfig-controller")
-	r.log = r.log.WithValues("kbsconfig", r.namespace)
+	r.log = r.log.WithValues("watchMode", r.WatchMode)
 
 	// Create an event recorder for emitting Kubernetes events
 	r.Recorder = mgr.GetEventRecorder("kbsconfig-controller")
@@ -1117,21 +1140,31 @@ func (r *KbsConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
+	namespaceMapper, err := namespaceToKbsConfigMapper(r.Client, r.log)
+	if err != nil {
+		return err
+	}
+
+	// Select the namespace filter based on the watch mode:
+	//   single-namespace: restrict to WatchNamespace (the operator's namespace)
+	//   multi-namespace:  restrict to namespaces labelled TrusteeNamespaceLabel=true
+	watchPredicate := r.watchPredicate(mgr)
+
 	// Create a new controller and add a watch for KbsConfig including the following secondary resources:
-	// KbsConfigMap, KbsSecret, KbsAsConfigMap, KbsRvpsConfigMap in the same namespace as the controller
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&confidentialcontainersorgv1alpha1.KbsConfig{}).
+	// KbsConfigMap, KbsSecret, KbsAsConfigMap, KbsRvpsConfigMap in the watched namespace(s)
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+		For(&confidentialcontainersorgv1alpha1.KbsConfig{}, builder.WithPredicates(watchPredicate)).
 		// Watch externally-referenced ConfigMaps and Secrets (not owned by KbsConfig)
 		// so that changes to user-supplied configuration trigger reconciliation.
 		Watches(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(configMapMapper),
-			builder.WithPredicates(namespacePredicate(r.namespace)),
+			builder.WithPredicates(watchPredicate),
 		).
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(secretMapper),
-			builder.WithPredicates(namespacePredicate(r.namespace)),
+			builder.WithPredicates(watchPredicate),
 		).
 		// Watch ConfigMaps and Secrets owned by KbsConfig so that accidental
 		// deletion triggers reconciliation and the controller recreates them.
@@ -1142,8 +1175,51 @@ func (r *KbsConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		// Watch NetworkPolicies owned by KbsConfig so that user edits/deletes
 		// self-heal on the next reconciliation.
-		Owns(&networkingv1.NetworkPolicy{}).
-		Complete(r)
+		Owns(&networkingv1.NetworkPolicy{})
+
+	if r.WatchMode == WatchModeMultiNamespace {
+		// Watch namespace opt-in transitions so existing KbsConfigs in a
+		// namespace are reconciled when the enable label is added.
+		ctrlBuilder = ctrlBuilder.Watches(
+			&corev1.Namespace{},
+			handler.EnqueueRequestsFromMapFunc(namespaceMapper),
+			builder.WithPredicates(namespaceOptInPredicate()),
+		)
+	}
+
+	return ctrlBuilder.Complete(r)
+}
+
+// namespaceToKbsConfigMapper enqueues every KbsConfig in a namespace when that
+// namespace opts in, so pre-existing CRs start reconciling without waiting for
+// another event.
+func namespaceToKbsConfigMapper(c client.Client, log logr.Logger) (handler.MapFunc, error) {
+	mapperFunc := func(ctx context.Context, o client.Object) []reconcile.Request {
+		namespace, ok := o.(*corev1.Namespace)
+		if !ok {
+			log.Info("Expected a Namespace, but got another type", "objectType", o.GetObjectKind())
+			return nil
+		}
+
+		kbsConfigList := &confidentialcontainersorgv1alpha1.KbsConfigList{}
+		if err := c.List(ctx, kbsConfigList, client.InNamespace(namespace.Name)); err != nil {
+			log.Info("Error in listing KbsConfig for namespace opt-in", "err", err)
+			return nil
+		}
+
+		requests := make([]reconcile.Request, 0, len(kbsConfigList.Items))
+		for _, kbsConfig := range kbsConfigList.Items {
+			requests = append(requests, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: kbsConfig.Namespace,
+					Name:      kbsConfig.Name,
+				},
+			})
+		}
+		return requests
+	}
+
+	return mapperFunc, nil
 }
 
 // create mapper to transform from ConfigMap to KbsConfig
@@ -1243,20 +1319,37 @@ func secretToKbsConfigMapper(c client.Client, log logr.Logger) (handler.MapFunc,
 	return mapperFunc, nil
 }
 
+// watchPredicate returns the namespace filter to apply to watched resources,
+// based on the configured watch mode. In single-namespace mode it restricts to
+// WatchNamespace; in multi-namespace mode it restricts to namespaces labelled
+// TrusteeNamespaceLabel=true. This only filters watch events; Reconcile also
+// re-checks live namespace eligibility because owned dependents are watched
+// without this predicate.
+func (r *KbsConfigReconciler) watchPredicate(mgr ctrl.Manager) predicate.Predicate {
+	if r.WatchMode == WatchModeMultiNamespace {
+		return labeledNamespacePredicate(mgr.GetClient())
+	}
+	return namespacePredicate(r.WatchNamespace)
+}
+
 // namespacePredicate is a custom predicate function that filters resources based on the namespace.
+// Objects being deleted are always admitted so finalizer cleanup can finish
+// even if the configured watch namespace no longer matches.
 func namespacePredicate(namespace string) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			return isResourceInNamespace(e.Object, namespace)
+			return objectBeingDeleted(e.Object) || isResourceInNamespace(e.Object, namespace)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			return isResourceInNamespace(e.ObjectNew, namespace)
+			return objectBeingDeleted(e.ObjectOld) || objectBeingDeleted(e.ObjectNew) || isResourceInNamespace(e.ObjectNew, namespace)
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			return isResourceInNamespace(e.Object, namespace)
+			// Always admit deletions; Reconcile tolerates missing objects and
+			// this ensures no cleanup event is dropped after a namespace opts out.
+			return true
 		},
 		GenericFunc: func(e event.GenericEvent) bool {
-			return isResourceInNamespace(e.Object, namespace)
+			return objectBeingDeleted(e.Object) || isResourceInNamespace(e.Object, namespace)
 		},
 	}
 }
@@ -1265,6 +1358,48 @@ func namespacePredicate(namespace string) predicate.Predicate {
 func isResourceInNamespace(obj metav1.Object, namespace string) bool {
 
 	return obj.GetNamespace() == namespace
+}
+
+// labeledNamespacePredicate filters resources to only those residing in a
+// namespace labelled with TrusteeNamespaceLabel=true. It is used in
+// multi-namespace watch mode so the operator only manages namespaces that a
+// cluster admin has explicitly opted in. Updates/deletes for objects already
+// marked for deletion are admitted even after the namespace label is removed,
+// allowing finalizer cleanup to finish for previously managed resources.
+func labeledNamespacePredicate(c client.Client) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return objectBeingDeleted(e.Object) || hasNamespaceLabel(c, e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return objectBeingDeleted(e.ObjectOld) || objectBeingDeleted(e.ObjectNew) || hasNamespaceLabel(c, e.ObjectNew)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			// Always admit deletions; Reconcile tolerates missing objects and
+			// this ensures no cleanup event is dropped after a namespace opts out.
+			return true
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return objectBeingDeleted(e.Object) || hasNamespaceLabel(c, e.Object)
+		},
+	}
+}
+
+// hasNamespaceLabel reports whether the object's namespace carries the
+// TrusteeNamespaceLabel=true label. Cluster-scoped objects and namespaces that
+// cannot be fetched are treated as not opted in.
+func hasNamespaceLabel(c client.Client, obj client.Object) bool {
+	namespaceName := obj.GetNamespace()
+	if namespaceName == "" {
+		return false
+	}
+
+	ns := &corev1.Namespace{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: namespaceName}, ns); err != nil {
+		return false
+	}
+
+	return ns.Labels[TrusteeNamespaceLabel] == "true"
 }
 
 // updateKbsConfigStatus checks the deployment status and updates KbsConfig accordingly

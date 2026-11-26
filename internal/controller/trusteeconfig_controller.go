@@ -31,10 +31,14 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	confidentialcontainersorgv1alpha1 "github.com/confidential-containers/trustee-operator/api/v1alpha1"
 )
@@ -51,6 +55,12 @@ type TrusteeConfigReconciler struct {
 	trusteeVersion string
 	log            logr.Logger
 	namespace      string
+	// WatchMode selects how many namespaces the operator reconciles:
+	// WatchModeSingleNamespace (default) or WatchModeMultiNamespace.
+	WatchMode string
+	// WatchNamespace is the single namespace to watch when WatchMode is
+	// WatchModeSingleNamespace. It is ignored in multi-namespace mode.
+	WatchNamespace string
 }
 
 //+kubebuilder:rbac:groups=confidentialcontainers.org,resources=trusteeconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -62,6 +72,7 @@ type TrusteeConfigReconciler struct {
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;delete
 //+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -88,6 +99,22 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Check if the TrusteeConfig is being deleted
 	if r.trusteeConfig.DeletionTimestamp != nil {
 		r.log.Info("TrusteeConfig is being deleted")
+		return ctrl.Result{}, nil
+	}
+
+	// Enforce namespace opt-in on every reconcile. Owned dependents and watched
+	// KbsConfigs are not namespace-filtered, so events can still enqueue a
+	// TrusteeConfig after its namespace's enable label has been removed. The
+	// deletion check above runs first so cleanup can finish for previously
+	// managed resources.
+	eligible, err := isNamespaceEligible(ctx, r.Client, r.WatchMode, r.WatchNamespace, r.namespace)
+	if err != nil {
+		r.log.Error(err, "Failed to check namespace eligibility")
+		return ctrl.Result{}, err
+	}
+	if !eligible {
+		r.log.Info("Namespace is not enabled for trustee management; skipping reconcile",
+			"namespace", r.namespace)
 		return ctrl.Result{}, nil
 	}
 
@@ -172,8 +199,19 @@ func (r *TrusteeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// operand image metadata.
 	r.getTemplateManager()
 
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}).
+	// Select the namespace filter for watched resources based on the watch mode:
+	//   single-namespace: restrict to WatchNamespace (the operator's namespace)
+	//   multi-namespace:  restrict to namespaces labelled TrusteeNamespaceLabel=true
+	// Reconcile re-checks eligibility against live cluster state as well.
+	var watchPredicate predicate.Predicate
+	if r.WatchMode == WatchModeMultiNamespace {
+		watchPredicate = labeledNamespacePredicate(mgr.GetClient())
+	} else {
+		watchPredicate = namespacePredicate(r.WatchNamespace)
+	}
+
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}, builder.WithPredicates(watchPredicate)).
 		// Watch the KbsConfig this controller creates so that a status change
 		// (e.g. IsReady transitioning to true) re-triggers TrusteeConfig reconcile.
 		Watches(
@@ -186,8 +224,55 @@ func (r *TrusteeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// triggered update loops converge quickly.
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Secret{}).
-		Owns(&corev1.PersistentVolumeClaim{}).
-		Complete(r)
+		Owns(&corev1.PersistentVolumeClaim{})
+
+	if r.WatchMode == WatchModeMultiNamespace {
+		namespaceMapper, err := namespaceToTrusteeConfigMapper(mgr.GetClient(), ctrl.Log.WithName("trusteeconfig-controller"))
+		if err != nil {
+			return err
+		}
+		// Watch namespace opt-in transitions so existing TrusteeConfigs in a
+		// namespace are reconciled when the enable label is added.
+		ctrlBuilder = ctrlBuilder.Watches(
+			&corev1.Namespace{},
+			handler.EnqueueRequestsFromMapFunc(namespaceMapper),
+			builder.WithPredicates(namespaceOptInPredicate()),
+		)
+	}
+
+	return ctrlBuilder.Complete(r)
+}
+
+// namespaceToTrusteeConfigMapper enqueues every TrusteeConfig in a namespace
+// when that namespace opts in, so pre-existing CRs start reconciling without
+// waiting for another event.
+func namespaceToTrusteeConfigMapper(c client.Client, log logr.Logger) (handler.MapFunc, error) {
+	mapperFunc := func(ctx context.Context, o client.Object) []reconcile.Request {
+		namespace, ok := o.(*corev1.Namespace)
+		if !ok {
+			log.Info("Expected a Namespace, but got another type", "objectType", o.GetObjectKind())
+			return nil
+		}
+
+		trusteeConfigList := &confidentialcontainersorgv1alpha1.TrusteeConfigList{}
+		if err := c.List(ctx, trusteeConfigList, client.InNamespace(namespace.Name)); err != nil {
+			log.Info("Error in listing TrusteeConfig for namespace opt-in", "err", err)
+			return nil
+		}
+
+		requests := make([]reconcile.Request, 0, len(trusteeConfigList.Items))
+		for _, trusteeConfig := range trusteeConfigList.Items {
+			requests = append(requests, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: trusteeConfig.Namespace,
+					Name:      trusteeConfig.Name,
+				},
+			})
+		}
+		return requests
+	}
+
+	return mapperFunc, nil
 }
 
 // createOrUpdateKbsConfig creates or updates a KbsConfig based on TrusteeConfig
