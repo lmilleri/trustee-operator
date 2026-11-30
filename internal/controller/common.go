@@ -24,6 +24,23 @@ const (
 	// KBS Deployment name
 	KbsDeploymentName = "trustee-deployment"
 
+	// KbsDeploymentVersionSelectionAnnotation marks a KBS Deployment created by
+	// an operator that understands trusteeVersion. Deployments without this
+	// annotation were created before version selection existed and must be
+	// preserved when the operator is upgraded.
+	KbsDeploymentVersionSelectionAnnotation = "trustee.confidentialcontainers.org/version-selection"
+
+	// LegacyOperandAnnotation durably records that a TrusteeConfig or KbsConfig
+	// is backed by a legacy operand, i.e. one created before version selection
+	// existed. It is stamped the first time the operator observes a pre-existing,
+	// unversioned operand whose Deployment lacks the version-selection marker.
+	// Once set, the operator always treats the operand as legacy (pinning its
+	// images) and never re-images it, regardless of later Deployment state. This
+	// makes legacy detection sticky and immune to reconcile races that could
+	// otherwise add the version-selection marker and flip the operand to
+	// version-managed.
+	LegacyOperandAnnotation = "trustee.confidentialcontainers.org/legacy"
+
 	// TrusteeNamespaceLabel is the namespace label that opts a namespace into
 	// trustee management when the operator runs in multi-namespace watch mode.
 	TrusteeNamespaceLabel = "trustee.confidentialcontainers.org/enabled"
@@ -105,10 +122,29 @@ const (
 	kbsDefaultLocalCacheDir = "/opt/confidential-containers/attestation-service/kds-store/vcek"
 )
 
+// legacyOperandAnnotationValue reports whether the sticky legacy annotation
+// records a legacy (true) or explicitly non-legacy (false) operand, and
+// whether the annotation is present at all.
+func legacyOperandAnnotationValue(annotations map[string]string) (bool, bool) {
+	value, ok := annotations[LegacyOperandAnnotation]
+	return value == "true", ok
+}
+
+// isLegacyOperand makes the legacy decision consistently for both controllers.
+// A remembered decision on the KbsConfig is authoritative. Otherwise an operand
+// Deployment that lacks the version-selection marker predates version
+// selection and is legacy.
+func isLegacyOperand(kbsConfigAnnotations map[string]string, versionAwareDeployment bool) bool {
+	if legacy, ok := legacyOperandAnnotationValue(kbsConfigAnnotations); ok {
+		return legacy
+	}
+	return !versionAwareDeployment
+}
+
 // standardLabels returns the common app.kubernetes.io labels applied to
 // operator-managed resources. When version is non-empty, it is added as the
 // app.kubernetes.io/version label to record the trustee template/operand version
-// (e.g. "v0.22" or "default").
+// (e.g. "v0.23" or "default").
 func standardLabels(instanceName, component, version string) map[string]string {
 	labels := map[string]string{
 		"app.kubernetes.io/managed-by": "trustee-operator",
